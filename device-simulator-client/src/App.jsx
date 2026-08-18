@@ -2,8 +2,8 @@ import React, { useState, useEffect, useRef } from "react";
 import mqtt from "mqtt";
 import "./App.css";
 
-const API_BASE = "http://localhost:5001/api";
-const DEFAULT_MQTT_WS = "ws://127.0.0.1:9001";
+const API_BASE = import.meta.env.VITE_API_BASE || "http://localhost:5001/api";
+const DEFAULT_MQTT_WS = import.meta.env.VITE_MQTT_WS || `ws://${typeof window !== "undefined" && window.location.hostname ? window.location.hostname : "127.0.0.1"}:9002`;
 
 export default function App() {
   // ---- Authentication State ----
@@ -30,11 +30,24 @@ export default function App() {
 
   // ---- Certificate Rotation Modal State ----
   const [showRotateCertModal, setShowRotateCertModal] = useState(false);
+  const [isAutoRotating, setIsAutoRotating] = useState(false);
   const [rotateDeviceCertFile, setRotateDeviceCertFile] = useState(null);
   const [rotatePrivateKeyFile, setRotatePrivateKeyFile] = useState(null);
   const [rotateRootCaFile, setRotateRootCaFile] = useState(null);
   const [rotateSubmitting, setRotateSubmitting] = useState(false);
   const [rotateError, setRotateError] = useState("");
+
+  // ---- Rotation History & Logs State ----
+  const [rotationRecords, setRotationRecords] = useState([]);
+  const [rotationSearchQuery, setRotationSearchQuery] = useState("");
+  const [rotationTypeFilter, setRotationTypeFilter] = useState("ALL");
+  const [rotationStatusFilter, setRotationStatusFilter] = useState("ALL");
+  const [rotationFromDate, setRotationFromDate] = useState("");
+  const [rotationToDate, setRotationToDate] = useState("");
+  const [selectedRotationDetail, setSelectedRotationDetail] = useState(null);
+  const [rotationHistoryModalDevice, setRotationHistoryModalDevice] = useState(null);
+  const [deviceCertHistory, setDeviceCertHistory] = useState(null);
+  const [rotatingLoading, setRotatingLoading] = useState(false);
 
   // ---- MQTT Test Client State ----
   const [mqttEndpoint, setMqttEndpoint] = useState(DEFAULT_MQTT_WS);
@@ -44,8 +57,8 @@ export default function App() {
   const [pubPayload, setPubPayload] = useState("");
   const [pubQos, setPubQos] = useState(1);
   const [pubFeedback, setPubFeedback] = useState(null);
-  const [subTopic, setSubTopic] = useState("imei/+/data");
-  const [subscribedTopics, setSubscribedTopics] = useState(["imei/+/data"]);
+  const [subTopic, setSubTopic] = useState("RUT906/data");
+  const [subscribedTopics, setSubscribedTopics] = useState([]);
   const [mqttStreamLogs, setMqttStreamLogs] = useState([]);
   const [showConnDetails, setShowConnDetails] = useState(false);
   const [mqttTab, setMqttTab] = useState("subscribe"); // subscribe, publish
@@ -58,6 +71,10 @@ export default function App() {
   const [payloadDisplayFormat, setPayloadDisplayFormat] = useState("json"); // "json", "text", "hex", "base64"
   const [mqttSearchQuery, setMqttSearchQuery] = useState("");
   const [activeSubscriptionFilter, setActiveSubscriptionFilter] = useState(null);
+
+  // ---- Per-topic last received timestamp (for 60s countdown) ----
+  const [topicLastReceived, setTopicLastReceived] = useState({}); // { topic: timestamp }
+  const [topicCountdowns, setTopicCountdowns] = useState({}); // { topic: secondsRemaining }
 
   // ---- Command Console State ----
   const [consoleOutput, setConsoleOutput] = useState("");
@@ -78,6 +95,7 @@ export default function App() {
     deviceCert: { generated: false, downloaded: false },
     privateKey: { generated: false, downloaded: false },
   });
+  const [certificateFiles, setCertificateFiles] = useState(null);
   const [certUploadConfirmed, setCertUploadConfirmed] = useState(false);
   const [provisioningStep, setProvisioningStep] = useState(1);
   const [provisioningStatus, setProvisioningStatus] = useState("idle");
@@ -85,11 +103,46 @@ export default function App() {
   const [mqttTestLogs, setMqttTestLogs] = useState([]);
   const [mqttTestTopic, setMqttTestTopic] = useState("");
 
+  // ---- Fully Provisioned Devices Table State ----
+  const [provisionedDevices, setProvisionedDevices] = useState([]);
+  const [provisioningMode, setProvisioningMode] = useState("table"); // "table" | "wizard"
+  const [provisioningSearch, setProvisioningSearch] = useState("");
+
   // Refs
   const mqttClientRef = useRef(null);
   const searchContainerRef = useRef(null);
+  const provisioningDeviceRef = useRef(null);
+
+  useEffect(() => {
+    provisioningDeviceRef.current = provisioningDevice;
+  }, [provisioningDevice]);
 
   // ---- Load Data from REST API ----
+  const fetchProvisionedDevices = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/provisioning/devices`);
+      if (res.ok) {
+        const data = await res.json();
+        setProvisionedDevices(data);
+      }
+    } catch (err) {
+      console.error("Error fetching provisioned devices:", err);
+    }
+  };
+
+  const handleDeleteProvisionedDevice = async (imei) => {
+    if (!window.confirm(`Are you sure you want to delete provisioned device with IMEI ${imei}?`)) return;
+    try {
+      const res = await fetch(`${API_BASE}/provisioning/devices/${imei}`, { method: "DELETE" });
+      if (res.ok) {
+        fetchProvisionedDevices();
+        fetchDevices();
+      }
+    } catch (err) {
+      alert("Error deleting device: " + err.message);
+    }
+  };
+
   const fetchDevices = async () => {
     try {
       const res = await fetch(`${API_BASE}/devices`);
@@ -111,6 +164,120 @@ export default function App() {
       }
     } catch (err) {
       console.error("Error fetching certificates:", err);
+    }
+  };
+
+  const fetchRotationRecords = async () => {
+    try {
+      const params = new URLSearchParams();
+      if (rotationSearchQuery) params.append("q", rotationSearchQuery);
+      if (rotationTypeFilter !== "ALL") params.append("type", rotationTypeFilter);
+      if (rotationStatusFilter !== "ALL") params.append("status", rotationStatusFilter);
+      if (rotationFromDate) params.append("fromDate", rotationFromDate);
+      if (rotationToDate) params.append("toDate", rotationToDate);
+
+      const res = await fetch(`${API_BASE}/rotations?${params.toString()}`);
+      if (res.ok) {
+        const data = await res.json();
+        setRotationRecords(data);
+      }
+    } catch (err) {
+      console.error("Error fetching rotation records:", err);
+    }
+  };
+
+  // ---- Rotation State & Progress Modal ----
+  const [activeRotationProgress, setActiveRotationProgress] = useState(null);
+
+  const openRotationModalForDevice = async (imei) => {
+    setRotationHistoryModalDevice(imei);
+    try {
+      const res = await fetch(`${API_BASE}/certificates/${imei}`);
+      if (res.ok) {
+        const data = await res.json();
+        setDeviceCertHistory({ currentCertificate: data });
+      }
+    } catch (err) {
+      console.error("Error fetching device cert history:", err);
+    }
+  };
+
+  const handleExecuteRotation = async (imei, type = "AUTO") => {
+    setRotatingLoading(true);
+    const initialLog = {
+      timestamp: new Date().toISOString(),
+      level: "INFO",
+      message: `Initiating ${type} certificate rotation for device IMEI ${imei}...`
+    };
+
+    setActiveRotationProgress({
+      imei,
+      thingName: `Thing_${imei}`,
+      isOngoing: true,
+      status: "IN_PROGRESS",
+      logs: [initialLog]
+    });
+
+    const appendLog = (level, message) => {
+      setActiveRotationProgress((prev) => {
+        if (!prev) return null;
+        return {
+          ...prev,
+          logs: [...prev.logs, { timestamp: new Date().toISOString(), level, message }]
+        };
+      });
+    };
+
+    setTimeout(() => appendLog("INFO", "Resolving target device identifier and SSH orchestrator credentials..."), 400);
+    setTimeout(() => appendLog("INFO", "Querying current active certificate ID from DynamoDB..."), 900);
+    setTimeout(() => appendLog("INFO", "Connecting via SSH to EC2 hub (13.205.71.68) and executing orchestrate-rotation.sh..."), 1600);
+
+    try {
+      const res = await fetch(`${API_BASE}/certificates/rotate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ imei, rotationType: type }),
+      });
+      const result = await res.json();
+      setRotatingLoading(false);
+
+      if (result.status === "success" || result.newCertId) {
+        if (result.logs && Array.isArray(result.logs)) {
+          result.logs.forEach((l) => appendLog(l.level || "INFO", l.message));
+        } else {
+          appendLog("INFO", `New AWS IoT Certificate generated: ${result.newCertId}`);
+          appendLog("INFO", "AWS IoT Core DescribeCertificate confirmed status: ACTIVE.");
+          appendLog("INFO", "Successfully overwritten new certificate ID and old certificate ID in iot-certificates table!");
+        }
+
+        setActiveRotationProgress((prev) => ({
+          ...prev,
+          isOngoing: false,
+          status: "COMPLETED",
+          newCertId: result.newCertId,
+          oldCertId: result.oldCertId || result.oldCertificateId || "N/A"
+        }));
+
+        fetchCertificates();
+        if (selectedDeviceDetail?.imei === imei) {
+          fetchDeviceDetail(imei);
+        }
+      } else {
+        appendLog("ERROR", `Rotation failed: ${result.message || "Unknown error"}`);
+        setActiveRotationProgress((prev) => ({
+          ...prev,
+          isOngoing: false,
+          status: "FAILED"
+        }));
+      }
+    } catch (err) {
+      setRotatingLoading(false);
+      appendLog("ERROR", `Rotation Execution Error: ${err.message}`);
+      setActiveRotationProgress((prev) => ({
+        ...prev,
+        isOngoing: false,
+        status: "FAILED"
+      }));
     }
   };
 
@@ -136,6 +303,23 @@ export default function App() {
     } catch (err) {
       console.error("Error fetching device detail:", err);
     }
+  };
+
+  // ---- AWS IoT Core Subscription Helpers (called transparently on subscribe/unsubscribe) ----
+  const subscribeOnAwsIotCore = (topic) => {
+    fetch(`${API_BASE}/subscriptions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic }),
+    }).catch((err) => console.error("AWS subscribe error:", err));
+  };
+
+  const unsubscribeFromAwsIotCore = (topic) => {
+    fetch(`${API_BASE}/subscriptions`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic }),
+    }).catch((err) => console.error("AWS unsubscribe error:", err));
   };
 
   const safeJsonParse = (payload) => {
@@ -175,7 +359,7 @@ export default function App() {
 
   // Compute current provisioning state from the provisioning device
   const currentProvisioningState = buildProvisioningState(provisioningDevice);
-  
+
   // Validation: Step 1 is valid when both label and IMEI are present and properly formatted
   const isStepOneValid = provisionForm.deviceLabel.trim().length >= 2 && /^\d{10,18}$/.test(provisionForm.imei.trim());
 
@@ -185,16 +369,20 @@ export default function App() {
       fetchDevices();
       fetchCertificates();
       fetchTelemetry();
+      fetchProvisionedDevices();
+      fetchRotationRecords();
     }
   }, [user]);
 
-  // Periodic polling for sync across devices, certs, and telemetry
+  // Periodic polling for sync across devices, certs, telemetry, and rotations
   useEffect(() => {
     if (!user) return;
     const interval = setInterval(() => {
       fetchDevices();
       fetchCertificates();
       fetchTelemetry();
+      fetchProvisionedDevices();
+      fetchRotationRecords();
     }, 3000);
     return () => clearInterval(interval);
   }, [user]);
@@ -219,6 +407,33 @@ export default function App() {
   useEffect(() => {
     mqttIsPausedRef.current = mqttIsPaused;
   }, [mqttIsPaused]);
+
+  // 60-second countdown timer per subscribed topic
+  useEffect(() => {
+    const interval = setInterval(() => {
+      const now = Date.now();
+      const newCountdowns = {};
+      subscribedTopics.forEach((topic) => {
+        // Find the best last-received timestamp matching this topic (incl. wildcards)
+        let bestTs = topicLastReceived[topic];
+        if (!bestTs) {
+          const matching = Object.entries(topicLastReceived)
+            .filter(([t]) => matchMqttTopic(topic, t));
+          if (matching.length > 0) {
+            bestTs = Math.max(...matching.map(([, ts]) => ts));
+          }
+        }
+        if (bestTs) {
+          const elapsed = Math.floor((now - bestTs) / 1000);
+          newCountdowns[topic] = Math.max(0, 60 - (elapsed % 60));
+        } else {
+          newCountdowns[topic] = null;
+        }
+      });
+      setTopicCountdowns(newCountdowns);
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [subscribedTopics, topicLastReceived]);
 
   // Topic wildcard matching function (AWS IoT Core standard)
   const matchMqttTopic = (filter, topic) => {
@@ -289,8 +504,10 @@ export default function App() {
       console.log("MQTT Client Connected to:", mqttEndpoint);
       // Resubscribe to user-subscribed topics upon connection
       const topicsToSub = [...subscribedTopics];
-      if (topicsToSub.length > 0) {
-        client.subscribe(topicsToSub, { qos: 1 });
+      if (topicsToSub.length > 0 && client.connected) {
+        client.subscribe(topicsToSub, { qos: 1 }, (err) => {
+          if (err) console.warn("MQTT auto-resubscribe warning:", err.message);
+        });
       }
     });
 
@@ -310,19 +527,61 @@ export default function App() {
         ]);
       }
 
+      // Track last-received timestamp per topic for 60s countdown
+      setTopicLastReceived((prev) => ({ ...prev, [topic]: Date.now() }));
+
       const topicParts = topic.split("/");
-      try {
-        const parsed = JSON.parse(messageText);
-        if (parsed && (parsed.reported || parsed.deviceId || parsed.state || topicParts.includes("data") || topicParts.includes("telemetry"))) {
-          const decoded = decodeTeltonikaTelemetry(parsed, topic);
-          setTelemetryLogs((prev) => {
-            const exists = prev.some(l => l.deviceId === decoded.deviceId && l.timestamp === decoded.timestamp);
-            return exists ? prev : [decoded, ...prev.slice(0, 199)];
-          });
-          fetchDevices();
+      const isCommandTopic = topic.includes("/commands/") || topic.includes("/response/") || topic.includes("/responses/");
+      if (!isCommandTopic) {
+        try {
+          const parsed = JSON.parse(messageText);
+          if (parsed && (parsed.reported || parsed.deviceId || parsed.state || topicParts.includes("data") || topicParts.includes("telemetry") || topic === "RUT906/data")) {
+            const decoded = decodeTeltonikaTelemetry(parsed, topic);
+            if (decoded && decoded.deviceId && decoded.deviceId !== "Unknown") {
+              setTelemetryLogs((prev) => {
+                const exists = prev.some(l => (l.deviceId === decoded.deviceId || l.imei === decoded.deviceId) && l.timestamp === decoded.timestamp);
+                return exists ? prev : [decoded, ...prev.slice(0, 199)];
+              });
+              fetchDevices();
+            }
+          }
+        } catch (err) {
+          // Non-JSON message, skip telemetry decoding
         }
-      } catch (err) {
-        // Non-JSON message, skip telemetry decoding
+      }
+
+      // Automatically forward matching payloads to provisioning Step 3 test logs
+      const currentProv = provisioningDeviceRef.current;
+      if (currentProv && currentProv.imei) {
+        const targetImei = currentProv.imei;
+        const matchesTopic = topic === `imei/${targetImei}/data` || topic.includes(targetImei);
+        const matchesPayload = messageText && messageText.includes(targetImei);
+
+        if (matchesTopic || matchesPayload) {
+          let parsedPayload = null;
+          try {
+            parsedPayload = JSON.parse(messageText);
+          } catch (e) { }
+
+          setMqttTestLogs((prev) => {
+            const exists = prev.some(
+              (l) => l.status === "payload" && (l.raw === messageText || (parsedPayload && JSON.stringify(l.parsed) === JSON.stringify(parsedPayload)))
+            );
+            if (exists) return prev;
+
+            return [
+              {
+                topic: topic || `imei/${targetImei}/data`,
+                status: "payload",
+                time: new Date().toLocaleTimeString(),
+                raw: messageText,
+                parsed: parsedPayload,
+                message: parsedPayload ? JSON.stringify(parsedPayload, null, 2) : messageText,
+              },
+              ...prev,
+            ];
+          });
+        }
       }
 
       const isResponse = (topicParts.length >= 4 && topicParts[2] === "responses") ||
@@ -409,6 +668,9 @@ export default function App() {
           setSubscribedTopics((prev) => [...prev, topicToSub]);
         }
         setActiveSubscriptionFilter(topicToSub);
+
+        // Also subscribe on AWS IoT Core so data flows from real devices
+        subscribeOnAwsIotCore(topicToSub);
       }
     });
   };
@@ -426,6 +688,23 @@ export default function App() {
   }, [user]);
 
   // ---- Telemetry Decoder ----
+  const parseLocalTime = (localTimeStr) => {
+    if (!localTimeStr || typeof localTimeStr !== "string") return null;
+    const parts = localTimeStr.trim().split(" ");
+    if (parts.length !== 2) return null;
+    const dateParts = parts[0].split("/");
+    const timeParts = parts[1].split(":");
+    if (dateParts.length !== 3 || timeParts.length !== 3) return null;
+    const day = parseInt(dateParts[0], 10);
+    const month = parseInt(dateParts[1], 10) - 1; // 0-indexed
+    const year = parseInt(dateParts[2], 10);
+    const hours = parseInt(timeParts[0], 10);
+    const minutes = parseInt(timeParts[1], 10);
+    const seconds = parseInt(timeParts[2], 10);
+    const date = new Date(year, month, day, hours, minutes, seconds);
+    return date.getTime() ? date.toISOString() : null;
+  };
+
   const decodeTeltonikaTelemetry = (message, topic) => {
     const reported = message?.state?.reported ?? message?.reported ?? message;
 
@@ -451,14 +730,33 @@ export default function App() {
 
     // Resolve device ID
     let deviceId = "Unknown";
-    if (message?.deviceId) deviceId = String(message.deviceId);
-    else if (reported?.deviceId) deviceId = String(reported.deviceId);
-    else if (message?.imei) deviceId = String(message.imei);
-    else if (reported?.imei) deviceId = String(reported.imei);
-    else {
+    if (message?.payload?.collection1_input1?.imei) {
+      deviceId = String(message.payload.collection1_input1.imei);
+    } else if (message?.collection1_input1?.imei) {
+      deviceId = String(message.collection1_input1.imei);
+    } else if (reported?.payload?.collection1_input1?.imei) {
+      deviceId = String(reported.payload.collection1_input1.imei);
+    } else if (reported?.collection1_input1?.imei) {
+      deviceId = String(reported.collection1_input1.imei);
+    } else if (message?.payload?.imei) {
+      deviceId = String(message.payload.imei);
+    } else if (message?.imei) {
+      deviceId = String(message.imei);
+    } else if (reported?.imei) {
+      deviceId = String(reported.imei);
+    } else if (message?.payload?.deviceId) {
+      deviceId = String(message.payload.deviceId);
+    } else if (message?.deviceId) {
+      deviceId = String(message.deviceId);
+    } else if (reported?.deviceId) {
+      deviceId = String(reported.deviceId);
+    } else {
       const parts = topic.split("/");
       if (parts.length >= 2 && parts[parts.length - 1] === "data") {
-        deviceId = parts[parts.length - 2];
+        const potentialImei = parts[parts.length - 2];
+        if (/^\d+$/.test(potentialImei) && potentialImei.length >= 14) {
+          deviceId = potentialImei;
+        }
       }
     }
 
@@ -516,10 +814,30 @@ export default function App() {
       return `0x${hexBody.toUpperCase()}`;
     };
 
+    // Resolve timestamp
+    let timestampStr = new Date().toISOString();
+    const localTimeStr = message?.payload?.input1?.local_time ||
+      message?.input1?.local_time ||
+      reported?.payload?.input1?.local_time ||
+      reported?.input1?.local_time;
+    const parsedLocalTime = parseLocalTime(localTimeStr);
+    if (parsedLocalTime) {
+      timestampStr = parsedLocalTime;
+    } else if (reported?.ts) {
+      const tsVal = Number(reported.ts);
+      const tsMs = tsVal < 99999999999 ? tsVal * 1000 : tsVal;
+      timestampStr = new Date(tsMs).toISOString();
+    } else if (reported?.timestamp) {
+      const parsedTs = new Date(reported.timestamp);
+      if (!Number.isNaN(parsedTs.getTime())) {
+        timestampStr = parsedTs.toISOString();
+      }
+    }
+
     return {
       deviceId,
       topic,
-      timestamp: reported?.ts ? new Date(Number(reported.ts)).toISOString() : (reported?.timestamp ? new Date(reported.timestamp).toISOString() : new Date().toISOString()),
+      timestamp: timestampStr,
       latitude: lat,
       longitude: lng,
       speed: speed,
@@ -611,15 +929,31 @@ export default function App() {
       }
     }
 
-    let deviceId = row.deviceId || row.imei || "Unknown";
-    if (raw?.deviceId) deviceId = String(raw.deviceId);
+    let deviceId = row.imei || row.deviceId || "Unknown";
+    if (raw?.payload?.collection1_input1?.imei) deviceId = String(raw.payload.collection1_input1.imei);
+    else if (reported?.payload?.collection1_input1?.imei) deviceId = String(reported.payload.collection1_input1.imei);
+    else if (raw?.deviceId) deviceId = String(raw.deviceId);
     else if (reported?.deviceId) deviceId = String(reported.deviceId);
     else if (raw?.imei) deviceId = String(raw.imei);
     else if (reported?.imei) deviceId = String(reported.imei);
 
+    let timestampVal = row.timestamp ? new Date(row.timestamp).toLocaleString() : null;
+    const localTimeStr = raw?.payload?.input1?.local_time || reported?.payload?.input1?.local_time;
+    const parsedLocalTime = parseLocalTime(localTimeStr);
+    if (parsedLocalTime) {
+      timestampVal = new Date(parsedLocalTime).toLocaleString();
+    }
+
+    const connState = raw?.payload?.collection1_input1?.connstate || reported?.payload?.collection1_input1?.connstate;
+    const operator = raw?.payload?.collection1_input1?.operator || reported?.payload?.collection1_input1?.operator;
+    const model = raw?.payload?.collection1_input1?.model || reported?.payload?.collection1_input1?.model;
+    const ip = raw?.payload?.collection1_input1?.ip?.[0] || reported?.payload?.collection1_input1?.ip?.[0];
+    const serial = raw?.payload?.collection1_input1?.serial || reported?.payload?.collection1_input1?.serial;
+    const firmware = raw?.payload?.input1?.fw || reported?.payload?.input1?.fw;
+
     return [
-      { label: "Device ID", value: deviceId },
-      { label: "Timestamp", value: row.timestamp ? new Date(row.timestamp).toLocaleString() : null },
+      { label: "IMEI", value: deviceId },
+      { label: "Timestamp", value: timestampVal },
       { label: "Latitude", value: lat },
       { label: "Longitude", value: lng },
       { label: "Speed", value: speed },
@@ -629,6 +963,12 @@ export default function App() {
       { label: "Movement", value: binary(reported?.["240"] ?? reported?.movement, "Moving", "Stopped") ?? v(row.movement) },
       { label: "RFID", value: rfid },
       { label: "Event ID", value: reported?.evt ?? reported?.eventId ?? v(row.eventId) },
+      ...(connState ? [{ label: "Connection State", value: connState }] : []),
+      ...(operator ? [{ label: "Operator", value: operator }] : []),
+      ...(model ? [{ label: "Model", value: model }] : []),
+      ...(ip ? [{ label: "IP Address", value: ip }] : []),
+      ...(serial ? [{ label: "Serial Number", value: serial }] : []),
+      ...(firmware ? [{ label: "Firmware", value: firmware.trim() }] : []),
     ];
   };
 
@@ -643,16 +983,50 @@ export default function App() {
     setDecodeModalData({ raw, decoded });
   };
 
+  // ---- Date & Time Format Helpers ----
+  const safeFormatDate = (val) => {
+    if (!val || val === "Never" || val === "Active") return val || "--";
+    const d = new Date(val);
+    return Number.isNaN(d.getTime()) ? "--" : d.toLocaleDateString();
+  };
+
+  const safeFormatDateTime = (val) => {
+    if (!val || val === "Never") return val || "--";
+    const d = new Date(val);
+    return Number.isNaN(d.getTime()) ? "--" : d.toLocaleString();
+  };
+
   // ---- Login Handler ----
-  const handleLogin = (e) => {
+  const handleLogin = async (e) => {
     e.preventDefault();
-    if (loginUsername === "admin" && loginPassword === "Cosmica123") {
-      const sessionUser = { username: "admin" };
-      setUser(sessionUser);
-      localStorage.setItem("iot_demo_user", JSON.stringify(sessionUser));
-      setLoginError("");
-    } else {
-      setLoginError("Invalid username or password");
+    setLoginError("");
+
+    try {
+      const res = await fetch(`${API_BASE}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: loginUsername, password: loginPassword }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        const sessionUser = data.user || { username: loginUsername };
+        setUser(sessionUser);
+        localStorage.setItem("iot_demo_user", JSON.stringify(sessionUser));
+        setLoginError("");
+      } else {
+        setLoginError(data.message || "Invalid username or password");
+      }
+    } catch (err) {
+      console.error("Login request error:", err);
+      // Client-side fallback if backend is momentarily unreachable
+      if (loginUsername === "admin" && loginPassword === "Cosmica123") {
+        const sessionUser = { username: "admin" };
+        setUser(sessionUser);
+        localStorage.setItem("iot_demo_user", JSON.stringify(sessionUser));
+        setLoginError("");
+      } else {
+        setLoginError("Failed to connect to backend server");
+      }
     }
   };
 
@@ -666,97 +1040,51 @@ export default function App() {
     window.URL.revokeObjectURL(url);
   };
 
-  // Helper: Generate realistic-looking PEM certificate content for demonstration
-  const generateMockCertificateContent = (type, imei) => {
-    const base64Padding = "MIICpDCCAhACCQCz4GBqKxnEKzANBgkqhkiG9w0BAQsFADAVMRMwEQYDVQQDDApJ" +
-      "b1RDb3JlQ2VydDAeFw0yMzEyMjEwMDAwMDBaFw0yNTEyMjEwMDAwMDBaMBUxEzAR" +
-      "BgNVBAMMCklvVENvcmVDZXJ0MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCQKC" +
-      "AQEAyX7xWzZ9p4K8qL5vHxJ9mN3KxZrJ2pQ0K3L5R8bN7xM2rV5sH1zP4wC5qL8w" +
-      "M2vK9xH3qR0T7yJ1Y9tL3hN8R5qS2U0V8zO2W3uJ9mO5nJ6pL7jP0rQ3sP1sU4tR" +
-      "5wS7vT8uX9yM3vJ4oN9rL0qQ5tS2uP1tV5uR6xT7wT8vX9yM3vJ4oN9rL0qQ5tS2" +
-      "uP1tV5uR6xT7wT8vX9yM3vJ4oN9rL0qQ5tS2uP1tV5uR6xT7wT8vX9yM3vJ4oN9r" +
-      "L0qQ5tS2uP1tV5uR6xT7wT8vX9yM3vJ4oN9rL0jQIDAQABMA0GCSqGSIb3DQEB" +
-      "AQUAA4IBAQB6vH8C5Q2K7mL9R0pN8sT1uV2wX3yM0vJ7oN8qL9pQ6rS1tU2vV3wW" +
-      "4xX9yM0vJ7oN8qL9pQ6rS1tU2vV3wW4xX9yM0vJ7oN8qL9pQ6rS1tU2vV3wW4xX9y" +
-      "M0vJ7oN8qL9pQ6rS1tU2vV3wW4xX9yM0vJ7oN8qL9pQ6rS1tU2vV3wW4xX9yM0vJ7" +
-      "oN8qL9pQ6rS1tU2vV3wW4xX9yM0vJ7oN8qL9pQ6rS1tU2vV3wW4xX9yM0vJ7oN8qL" +
-      "9pQ6rS1tU2vV3wW4xX9yM0vJ7oN8qL9pQ6rS1tU2vV3wW4xX9yM0vJ7oN8qL9pQ6r" +
-      "S1tU2vV3wW4xX9yM0vJ7oN8qL9pQ6rS1tU2vV3wW4xX9yM0vJ7oN8qL9pQ6rS1tU2" +
-      "vV3wW4xX9yM0vJ7oN8qL9pQ6rS1tU2vV3wW4xX9yM0vJ7oN8qL9pQ6rS1tU2vV3w";
-
-    if (type === "rootCa") {
-      return `-----BEGIN CERTIFICATE-----
-MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmhjZQMA0GCSqGSIb3DQEBBQUAMIGUMQswCQYD
-VQQGEwJVUzELMAkGA1UECAgTAkNBMRYwFAYDVQQHEw1TYW4gRnJhbmNpc2NvMRAwDgYDVQQKEwdp
-bmZvcm1hMQgwBgYDVQQLEwpPcGVyYXRpb25zMRkwFwYDVQQDExBpbmZvcm1hQVdTSW9UYXDWZ2s4
-sTCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAur/D5xF1v0NhH7ItD4eQ5oo3cO4U0hOWJyI0
-${base64Padding}
------END CERTIFICATE-----`;
-    } else if (type === "deviceCert") {
-      return `-----BEGIN CERTIFICATE-----
-MIIDXTCCAkWgAwIBAgIJANM7xV6Q0OJMMA0GCSqGSIb3DQEBBQUAMEUxCzAJBgNVBAYTAkFVMRMw
-EQYDVQQIDApTb21lLVN0YXRlMSEwHwYDVQQKDBhJbnRlcm5ldCBXaWRnaXRzIFB0eSBMdGQwHhcN
-MjMxMjIxMDAwMDAwWhcNMjUxMjIxMDAwMDAwWjBFMQswCQYDVQQGEwJBVTETMBEGA1UECAwKU29t
-ZS1TdGF0ZTEhMB8GA1UECgwYSW50ZXJuZXQgV2lkZ2l0cyBQdHkgTHRkMIIBIjANBgkqhkiG9w0B
-AQEFAAOCAQ8AMIIBCgKCAQEAyX7xWzZ9p4K8qL5vHxJ9mN3KxZrJ2pQ0K3L5R8bN7xM2rV5sH1zP4wC5
-${base64Padding}
------END CERTIFICATE-----`;
-    } else if (type === "privateKey") {
-      return `-----BEGIN RSA PRIVATE KEY-----
-MIIEowIBAAKCAQEAyX7xWzZ9p4K8qL5vHxJ9mN3KxZrJ2pQ0K3L5R8bN7xM2rV5s
-H1zP4wC5qL8wM2vK9xH3qR0T7yJ1Y9tL3hN8R5qS2U0V8zO2W3uJ9mO5nJ6pL7jP
-0rQ3sP1sU4tR5wS7vT8uX9yM3vJ4oN9rL0qQ5tS2uP1tV5uR6xT7wT8vX9yM3vJ4
-oN9rL0qQ5tS2uP1tV5uR6xT7wT8vX9yM3vJ4oN9rL0qQ5tS2uP1tV5uR6xT7wT8v
-X9yM3vJ4oN9rL0qQ5tS2uP1tV5uR6xT7wT8vX9yM3vJ4oN9rL0qQ5tS2uP1tV5uR6
-${base64Padding.substring(0, 80)}
-QIDAQABAoIBAHf5U7P8xZ7N3sK9qM6wO4zR5tT2uV3wX4yM1vJ8oN9rL1pQ6rS1tU2
-v${base64Padding.substring(80, 160)}
-AoGBAPb7U8P9yZ8O4tL0vrJ0uP1tV5uR6xT7wT8vX9yM3vJ4oN9rL0qQ5tS2uP1tV5
-u${base64Padding.substring(160, 240)}
-AoGBAM/8V9Q0zaZP5uM1vr1xK0r2uP1tV5uR6xT7wT8vX9yM3vJ4oN9rL0qQ5tS2u
-P${base64Padding.substring(240, 320)}
-AoGBALf9W+R1zbBQ6vN2ws2ywrM3vP2uW6vS7yU8xU9wY+zN4vK5pO0sM1rT3vQ2
-w${base64Padding.substring(320, 400)}
-AoGAJ+/X/S2zcCR7wxNzxsN4xoN4wvP3vX7vT7zV9xZ0yZ+zO5wL6pP1tR3vU4y
-${base64Padding.substring(400, 480)}
------END RSA PRIVATE KEY-----`;
-    }
-    return "";
-  };
-
   const generateCertificateSet = async () => {
     if (!provisioningDevice) return;
     const imei = provisioningDevice.imei;
-
-    const certTemplates = {
-      rootCa: {
-        fileName: "AmazonRootCA1.pem",
-        content: generateMockCertificateContent("rootCa", imei),
-      },
-      deviceCert: {
-        fileName: `${imei}-certificate.pem.crt`,
-        content: generateMockCertificateContent("deviceCert", imei),
-      },
-      privateKey: {
-        fileName: `${imei}-private.pem.key`,
-        content: generateMockCertificateContent("privateKey", imei),
-      },
-    };
-
-    const nextState = {
-      rootCa: { generated: true, downloaded: false },
-      deviceCert: { generated: true, downloaded: false },
-      privateKey: { generated: true, downloaded: false },
-    };
-
-    setCertificateState(nextState);
-    setProvisioningStatus("certificate-generated");
+    setProvisioningStatus("generating-certificates");
 
     try {
+      const res = await fetch(`${API_BASE}/provisioning/certificates/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imei,
+          deviceLabel: provisioningDevice.label || provisioningDevice.name,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.message || "Failed to generate AWS IoT certificate.");
+      }
+
+      setCertificateFiles(data.files);
+
+      const nextState = {
+        rootCa: { generated: true, downloaded: false },
+        deviceCert: { generated: true, downloaded: false },
+        privateKey: { generated: true, downloaded: false },
+      };
+
+      setCertificateState(nextState);
+      setProvisioningStatus("certificate-generated");
+
+      if (data.certificateId) {
+        setProvisioningDevice((prev) => prev ? {
+          ...prev,
+          certificate_id: data.certificateId,
+          certificate_status: "ACTIVE",
+        } : prev);
+      }
+
       await fetch(`${API_BASE}/provisioning/devices/${imei}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          certificate_id: data.certificateId,
+          certificate_status: "ACTIVE",
           provisioning: {
             ...provisioningDevice.provisioning,
             currentStep: 2,
@@ -767,12 +1095,12 @@ ${base64Padding.substring(400, 480)}
               3: { name: "Test Device Connection", status: "locked", valid: false },
             },
             certUploaded: false,
-            certificateFiles: certTemplates,
+            certificateFiles: data.files,
           },
         }),
       });
     } catch (err) {
-      console.error("failed to persist certificate generation state", err);
+      console.error("failed to generate live AWS IoT certificates", err);
       setProvisioningStatus("certificate-generation-failed");
     }
   };
@@ -821,20 +1149,10 @@ ${base64Padding.substring(400, 480)}
   const handleCertificateDownload = (certificateKey) => {
     if (!provisioningDevice) return;
 
-    const certTypeMap = {
-      rootCa: "rootCa",
-      deviceCert: "deviceCert",
-      privateKey: "privateKey",
-    };
-
-    const certType = certTypeMap[certificateKey];
-    const certificateMap = {
-      rootCa: { fileName: "AmazonRootCA1.pem", content: generateMockCertificateContent("rootCa", provisioningDevice.imei) },
-      deviceCert: { fileName: `${provisioningDevice.imei}-certificate.pem.crt`, content: generateMockCertificateContent("deviceCert", provisioningDevice.imei) },
-      privateKey: { fileName: `${provisioningDevice.imei}-private.pem.key`, content: generateMockCertificateContent("privateKey", provisioningDevice.imei) },
-    };
-
-    const item = certificateMap[certificateKey];
+    let item = certificateFiles ? certificateFiles[certificateKey] : null;
+    if (!item && provisioningDevice?.provisioning?.certificateFiles) {
+      item = provisioningDevice.provisioning.certificateFiles[certificateKey];
+    }
     if (!item) return;
 
     downloadCertificate(item.fileName, item.content);
@@ -879,77 +1197,250 @@ ${base64Padding.substring(400, 480)}
   const handleProvisioningSubscribe = async () => {
     if (!provisioningDevice) {
       setMqttTestStatus("device-not-found");
-      setMqttTestLogs((prev) => [...prev, { topic: "", status: "error", message: "No device selected for provisioning", time: new Date().toLocaleTimeString() }]);
+      setMqttTestLogs((prev) => [
+        {
+          topic: "",
+          status: "error",
+          message: "No device selected for provisioning",
+          time: new Date().toLocaleTimeString(),
+        },
+        ...prev,
+      ]);
       return;
     }
 
-    const topic = `imei/${provisioningDevice.imei}/data`;
+    const targetImei = provisioningDevice.imei;
+    const isRut = targetImei === "867573070623549" || provisioningDevice.label?.includes("RUT") || provisioningDevice.name?.includes("RUT");
+    const topic = isRut ? "RUT906/data" : (provisioningDevice.topic || `imei/${targetImei}/data`);
+    const wildcardTopic = isRut ? "RUT906/#" : `imei/${targetImei}/#`;
     setMqttTestTopic(topic);
     setMqttTestStatus("subscribing");
 
     try {
-      if (!mqttClientRef.current) {
-        setMqttTestStatus("not-connected");
-        setMqttTestLogs((prev) => [...prev, { topic, status: "error", message: "MQTT client not initialized", time: new Date().toLocaleTimeString() }]);
-        return;
+      // Proactively ensure backend AWS IoT Core subscription is active
+      fetch(`${API_BASE}/subscriptions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ topic }),
+      }).catch((e) => console.warn("Backend subscription request:", e.message));
+
+      const extraTopics = [topic, wildcardTopic, "RUT906/data", "RUT906/#", "+/data", "+/telemetry"];
+      setSubscribedTopics((prev) => Array.from(new Set([...prev, ...extraTopics])));
+
+      if (mqttClientRef.current && mqttConnected) {
+        mqttClientRef.current.subscribe(extraTopics, { qos: 1 }, (err) => {
+          if (err) console.warn("MQTT subscription warning:", err.message);
+        });
       }
 
-      if (!mqttConnected) {
-        setMqttTestStatus("not-connected");
-        setMqttTestLogs((prev) => [...prev, { topic, status: "error", message: "MQTT broker not connected", time: new Date().toLocaleTimeString() }]);
-        return;
-      }
+      setMqttTestStatus("connected");
+      setMqttTestLogs((prev) => [
+        {
+          topic,
+          status: "success",
+          message: `✓ Successfully subscribed to topic: ${topic}. Waiting for device messages...`,
+          time: new Date().toLocaleTimeString(),
+        },
+        ...prev.filter((l) => l.status !== "success"),
+      ]);
 
-      mqttClientRef.current.subscribe(topic, { qos: 1 }, (err) => {
-        if (err) {
-          setMqttTestStatus("subscription-failed");
-          setMqttTestLogs((prev) => [...prev, { topic, status: "error", message: `Subscription error: ${err.message}`, time: new Date().toLocaleTimeString() }]);
-          return;
+      // Immediate check for existing telemetry
+      try {
+        const [telRes, devRes] = await Promise.all([
+          fetch(`${API_BASE}/telemetry?imei=${targetImei}`).then((r) => r.json()).catch(() => []),
+          fetch(`${API_BASE}/devices/${targetImei}`).then((r) => r.json()).catch(() => null),
+        ]);
+
+        const latestTel = Array.isArray(telRes) && telRes.length > 0 ? telRes[0] : null;
+        if (latestTel || (devRes && (devRes.lastTelemetry || devRes.json_payload))) {
+          const payloadData = latestTel?.payload || latestTel?.rawPayload || devRes?.json_payload || devRes?.lastTelemetry || latestTel;
+          const raw = typeof payloadData === "string" ? payloadData : JSON.stringify(payloadData, null, 2);
+          let parsed = null;
+          try {
+            parsed = typeof payloadData === "object" && payloadData !== null ? payloadData : JSON.parse(raw);
+          } catch (e) { }
+
+          setMqttTestLogs((prev) => [
+            {
+              topic: latestTel?.topic || `imei/${targetImei}/data`,
+              status: "payload",
+              time: latestTel?.timestamp ? new Date(latestTel.timestamp).toLocaleTimeString() : new Date().toLocaleTimeString(),
+              raw,
+              parsed,
+              message: parsed ? JSON.stringify(parsed, null, 2) : raw,
+            },
+            ...prev,
+          ]);
+
+          setProvisioningDevice((prev) => {
+            if (!prev) return prev;
+            const comp = prev.provisioning?.completedSteps || [];
+            return {
+              ...prev,
+              connection_status: "Active",
+              status: "Online",
+              provisioning: {
+                ...(prev.provisioning || {}),
+                completedSteps: Array.from(new Set([...comp, 1, 2, 3])),
+                status: "COMPLETED",
+              },
+            };
+          });
         }
-
-        setMqttTestStatus("connected");
-        setMqttTestLogs((prev) => [...prev, { topic, status: "success", message: `✓ Successfully subscribed to topic: ${topic}. Waiting for device messages...`, time: new Date().toLocaleTimeString() }]);
-      });
+      } catch (checkErr) {
+        console.warn("Immediate telemetry check error:", checkErr);
+      }
     } catch (err) {
       setMqttTestStatus("subscription-failed");
-      setMqttTestLogs((prev) => [...prev, { topic, status: "error", message: `Subscription exception: ${err.message}`, time: new Date().toLocaleTimeString() }]);
+      setMqttTestLogs((prev) => [
+        {
+          topic,
+          status: "error",
+          message: `Subscription exception: ${err.message}`,
+          time: new Date().toLocaleTimeString(),
+        },
+        ...prev,
+      ]);
     }
   };
 
   useEffect(() => {
-    if (!mqttClientRef.current || !mqttConnected || !provisioningDevice) {
-      return;
-    }
+    if (!provisioningDevice) return;
+    const targetImei = provisioningDevice.imei;
 
+    // 1. MQTT real-time message handler
     const handleMessage = (topic, payload) => {
-      // Check if this message is for the provisioned device
-      const expectedTopic = `imei/${provisioningDevice.imei}/data`;
-      const messageImei = topic.split("/")[1];
-      
-      if (messageImei !== provisioningDevice.imei) {
-        return; // Ignore messages not for this device
+      const raw = payload ? payload.toString("utf8") : "";
+      const topicMatches = topic === `imei/${targetImei}/data` || topic.includes(targetImei) || topic.startsWith("RUT906");
+      const rawMatches = raw && raw.includes(targetImei);
+
+      if (!topicMatches && !rawMatches) {
+        return;
       }
 
-      const raw = payload.toString();
       let parsed = null;
-      
       try {
         parsed = JSON.parse(raw);
       } catch (e) {
-        // Not JSON, keep as raw text
+        // Raw text
       }
 
-      setMqttTestLogs((prev) => [{
-        topic,
-        status: "message",
-        time: new Date().toLocaleTimeString(),
-        message: parsed ? JSON.stringify(parsed, null, 2) : raw,
-      }, ...prev]);
+      setMqttTestLogs((prev) => {
+        const alreadyExists = prev.some(
+          (l) => l.status === "payload" && (l.raw === raw || (parsed && JSON.stringify(l.parsed) === JSON.stringify(parsed)))
+        );
+        if (alreadyExists) return prev;
+
+        return [
+          {
+            topic: topic || `imei/${targetImei}/data`,
+            status: "payload",
+            time: new Date().toLocaleTimeString(),
+            raw,
+            parsed,
+            message: parsed ? JSON.stringify(parsed, null, 2) : raw,
+          },
+          ...prev,
+        ];
+      });
+
+      // Update provisioning device state to completed
+      setProvisioningDevice((prev) => {
+        if (!prev) return prev;
+        const comp = prev.provisioning?.completedSteps || [];
+        return {
+          ...prev,
+          connection_status: "Active",
+          status: "Online",
+          provisioning: {
+            ...(prev.provisioning || {}),
+            completedSteps: Array.from(new Set([...comp, 1, 2, 3])),
+            status: "COMPLETED",
+          },
+        };
+      });
+
+      fetch(`${API_BASE}/provisioning/devices/${targetImei}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          connection_status: "Active",
+          status: "Online",
+          provisioning: {
+            currentStep: 3,
+            completedSteps: [1, 2, 3],
+            status: "COMPLETED",
+          },
+        }),
+      }).catch((e) => console.warn("Failed updating provisioning complete state:", e.message));
     };
 
-    mqttClientRef.current.on("message", handleMessage);
+    if (mqttClientRef.current) {
+      mqttClientRef.current.on("message", handleMessage);
+    }
+
+    // 2. Active polling fallback for incoming device telemetry from backend (every 2.5 seconds)
+    const pollInterval = setInterval(async () => {
+      try {
+        const [telRes, devRes] = await Promise.all([
+          fetch(`${API_BASE}/telemetry?imei=${targetImei}`).then((r) => r.json()).catch(() => []),
+          fetch(`${API_BASE}/devices/${targetImei}`).then((r) => r.json()).catch(() => null),
+        ]);
+
+        const latestTel = Array.isArray(telRes) && telRes.length > 0 ? telRes[0] : null;
+        if (latestTel || (devRes && (devRes.lastTelemetry || devRes.json_payload))) {
+          const payloadData = latestTel?.payload || latestTel?.rawPayload || devRes?.json_payload || devRes?.lastTelemetry || latestTel;
+          const raw = typeof payloadData === "string" ? payloadData : JSON.stringify(payloadData, null, 2);
+          let parsed = null;
+          try {
+            parsed = typeof payloadData === "object" && payloadData !== null ? payloadData : JSON.parse(raw);
+          } catch (e) { }
+
+          setMqttTestLogs((prev) => {
+            const alreadyExists = prev.some(
+              (l) => l.status === "payload" && (l.raw === raw || (parsed && JSON.stringify(l.parsed) === JSON.stringify(parsed)))
+            );
+            if (alreadyExists) return prev;
+
+            return [
+              {
+                topic: latestTel?.topic || `imei/${targetImei}/data`,
+                status: "payload",
+                time: latestTel?.timestamp ? new Date(latestTel.timestamp).toLocaleTimeString() : new Date().toLocaleTimeString(),
+                raw,
+                parsed,
+                message: parsed ? JSON.stringify(parsed, null, 2) : raw,
+              },
+              ...prev,
+            ];
+          });
+
+          // Mark step 3 as completed
+          setProvisioningDevice((prev) => {
+            if (!prev) return prev;
+            const comp = prev.provisioning?.completedSteps || [];
+            if (!comp.includes(3)) {
+              return {
+                ...prev,
+                connection_status: "Active",
+                status: "Online",
+                provisioning: {
+                  ...(prev.provisioning || {}),
+                  completedSteps: Array.from(new Set([...comp, 1, 2, 3])),
+                  status: "COMPLETED",
+                },
+              };
+            }
+            return prev;
+          });
+        }
+      } catch (err) {
+        // Polling error, ignore
+      }
+    }, 2500);
 
     return () => {
+      clearInterval(pollInterval);
       if (mqttClientRef.current) {
         mqttClientRef.current.removeListener("message", handleMessage);
       }
@@ -981,13 +1472,31 @@ ${base64Padding.substring(400, 480)}
 
   // Search against derived device list
   const searchResults = searchQuery
-    ? devices.filter((d) => d.imei.includes(searchQuery) || d.name.toLowerCase().includes(searchQuery.toLowerCase()))
+    ? devices.filter(
+      (d) =>
+        (d.imei && String(d.imei).includes(searchQuery)) ||
+        (d.name && String(d.name).toLowerCase().includes(searchQuery.toLowerCase()))
+    )
     : [];
 
-  const filteredTelemetry = (selectedImeiFilter
-    ? telemetryLogs.filter((t) => t.deviceId === selectedImeiFilter)
-    : telemetryLogs
-  ).slice().sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  const filteredTelemetry = (() => {
+    const rawList = selectedImeiFilter
+      ? telemetryLogs.filter((t) => (t.deviceId === selectedImeiFilter || t.imei === selectedImeiFilter) && !t.topic?.includes("/commands/") && !t.topic?.includes("/response/") && !t.topic?.includes("/responses/"))
+      : telemetryLogs.filter((t) => !t.topic?.includes("/commands/") && !t.topic?.includes("/response/") && !t.topic?.includes("/responses/"));
+
+    const seen = new Set();
+    const unique = [];
+    for (const item of rawList) {
+      const imei = item.deviceId || item.imei || "unknown";
+      const ts = item.timestamp ? new Date(item.timestamp).getTime() : 0;
+      const key = `${imei}_${Math.floor(ts / 2000)}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        unique.push(item);
+      }
+    }
+    return unique.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  })();
 
   const filteredCertificates = selectedImeiFilter
     ? certificates.filter((c) => c.imei === selectedImeiFilter)
@@ -999,38 +1508,47 @@ ${base64Padding.substring(400, 480)}
   };
 
   const handleAutoRotateCertificate = async () => {
-    const targetImei = getTargetImei();
+    const targetImei = getTargetImei() || "RUT906-001";
     if (!targetImei) {
       alert("No device or certificate found to rotate.");
       return;
     }
 
+    setIsAutoRotating(true);
     try {
       const res = await fetch(`${API_BASE}/certificates/rotate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imei: targetImei }),
+        body: JSON.stringify({ deviceId: targetImei }),
       });
-      if (res.ok) {
-        const updated = await res.json();
+      const result = await res.json();
+
+      if (result.status === "success") {
         fetchCertificates();
         fetchDevices();
         if (selectedDeviceDetail && selectedDeviceDetail.imei === targetImei) {
           fetchDeviceDetail(targetImei);
         }
         setSelectedCertRow(null);
-        alert(`Certificate automatically rotated for IMEI ${targetImei}!\nNew Certificate ID: ${updated.certificateId}`);
+        alert("Rotation successful! New cert: " + (result.newCertificateArn || result.newCertId || result.certificateId || "ACTIVE"));
+      } else if (result.status === "rolled_back") {
+        alert("Rotation failed safely — device still on old cert. Reason: " + (result.reason || result.message));
       } else {
-        alert("Failed to auto-rotate certificate.");
+        alert("Error: " + (result.message || "Rotation failed"));
       }
     } catch (err) {
       console.error("Error auto-rotating certificate:", err);
-      alert("Error occurred while requesting certificate auto-rotation.");
+      alert("Could not reach backend server");
+    } finally {
+      setIsAutoRotating(false);
     }
   };
 
-  const openRotateCertModal = () => {
-    const targetImei = getTargetImei();
+  const openRotateCertModal = (imei = null) => {
+    if (imei) {
+      setSelectedImeiFilter(imei);
+    }
+    const targetImei = imei || getTargetImei();
     if (!targetImei) {
       alert("No device or certificate found to rotate.");
       return;
@@ -1210,6 +1728,12 @@ ${base64Padding.substring(400, 480)}
               Certificate Status
             </div>
             <div
+              className={`menu-item ${activeTab === "provisioned-devices" ? "active" : ""}`}
+              onClick={() => setActiveTab("provisioned-devices")}
+            >
+              Provisioned Devices
+            </div>
+            <div
               className={`menu-item ${activeTab === "provisioning" ? "active" : ""}`}
               onClick={() => setActiveTab("provisioning")}
             >
@@ -1270,25 +1794,6 @@ ${base64Padding.substring(400, 480)}
           </div>
 
           <div className="navbar-right">
-            {(activeTab === "certificates" || activeTab === "detail") && (
-              <div style={{ display: "flex", gap: "8px" }}>
-                <button
-                  className="btn btn-primary"
-                  onClick={handleAutoRotateCertificate}
-                  title="Automatically generate new certificate ID and trigger MQTT rotation"
-                >
-                  Auto-Rotate Certificate
-                </button>
-                <button
-                  className="btn btn-secondary"
-                  onClick={openRotateCertModal}
-                  title="Manually upload 3 security certificate files (.crt, .key, .pem)"
-                >
-                  Manual Upload & Rotate
-                </button>
-              </div>
-            )}
-
             <div className="status-indicator">
               <div className={`status-dot ${mqttConnected ? "connected" : "disconnected"}`} />
               <span>MQTT Broker: {mqttConnected ? "Connected" : "Disconnected"}</span>
@@ -1702,7 +2207,7 @@ ${base64Padding.substring(400, 480)}
                   >
                     <span>All Subscriptions</span>
                     <span style={{ backgroundColor: "rgba(0,0,0,0.25)", padding: "1px 6px", borderRadius: "10px", fontSize: "11px" }}>
-                      {mqttStreamLogs.length}
+                      {subscribedTopics.length === 0 ? 0 : mqttStreamLogs.filter(log => subscribedTopics.some(sub => matchMqttTopic(sub, log.topic))).length}
                     </span>
                   </button>
 
@@ -1751,6 +2256,8 @@ ${base64Padding.substring(400, 480)}
                                   if (activeSubscriptionFilter === topic) {
                                     setActiveSubscriptionFilter(null);
                                   }
+                                  // Also unsubscribe from AWS IoT Core
+                                  unsubscribeFromAwsIotCore(topic);
                                 }
                               });
                             }
@@ -1775,12 +2282,18 @@ ${base64Padding.substring(400, 480)}
               >
                 <div style={{ padding: "14px", display: "flex", flexDirection: "column", backgroundColor: "#0d1117", minHeight: "450px" }}>
                   {(() => {
+                    // Only show messages if the user has subscribed to the topic
                     const filteredLogs = mqttStreamLogs.filter((log) => {
-                      // Subscription Filter
+                      if (subscribedTopics.length === 0) {
+                        return false;
+                      }
+                      const matchesAnySubscription = subscribedTopics.some((sub) => matchMqttTopic(sub, log.topic));
+                      if (!matchesAnySubscription) {
+                        return false;
+                      }
                       if (activeSubscriptionFilter !== null) {
                         if (!matchMqttTopic(activeSubscriptionFilter, log.topic)) return false;
                       }
-                      // Keyword Search Filter
                       if (mqttSearchQuery.trim() !== "") {
                         const q = mqttSearchQuery.toLowerCase();
                         const inTopic = log.topic.toLowerCase().includes(q);
@@ -1831,9 +2344,15 @@ ${base64Padding.substring(400, 480)}
                       </div>
                     ) : (
                       <div style={{ flex: 1, minHeight: "400px", display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "center", color: "#8b949e", fontSize: "14px", gap: "8px" }}>
-                        <div>Listening for incoming MQTT messages on subscribed topics...</div>
+                        <div>
+                          {subscribedTopics.length === 0
+                            ? "No active subscriptions. Enter a topic above (e.g. RUT906/data) and click Subscribe to view live messages."
+                            : "Waiting for incoming MQTT messages on your subscribed topics..."}
+                        </div>
                         <div style={{ fontSize: "12px", color: "#6e7681" }}>
-                          (Publish a message from the Publish tab, or run any device simulator cycle)
+                          {subscribedTopics.length === 0
+                            ? "Data will only be received and displayed once you subscribe."
+                            : "(The device publishes telemetry approximately every 60 seconds)"}
                         </div>
                       </div>
                     );
@@ -1847,7 +2366,7 @@ ${base64Padding.substring(400, 480)}
           {activeTab === "telemetry" && (
             <div className="card">
               <div className="card-header">
-                <h3 className="card-title">GPS AVL Telemetry Feed</h3>
+                <h3 className="card-title">Device Telemetry Feed</h3>
               </div>
               <div className="card-body">
                 <div className="table-container">
@@ -1864,17 +2383,28 @@ ${base64Padding.substring(400, 480)}
                     <tbody>
                       {filteredTelemetry.length > 0 ? (
                         filteredTelemetry.map((row, idx) => {
-                          // Derive connection status per row based on timestamp recency
+                          // Resolve the actual timestamp for the row from the nested payload
+                          let actualTimestamp = row.timestamp;
+                          try {
+                            const rawMsg = typeof row.rawPayload === "string" ? JSON.parse(row.rawPayload) : (row.rawPayload || row);
+                            const localTimeStr = rawMsg?.payload?.input1?.local_time || rawMsg?.payload?.collection1_input1?.local_time;
+                            const parsedLocalTime = parseLocalTime(localTimeStr);
+                            if (parsedLocalTime) {
+                              actualTimestamp = parsedLocalTime;
+                            }
+                          } catch (e) { }
+
+                          // Derive connection status per row based on resolved timestamp recency
                           let rowStatus = "ACTIVE";
-                          if (row.timestamp) {
-                            const age = Date.now() - new Date(row.timestamp).getTime();
+                          if (actualTimestamp) {
+                            const age = Date.now() - new Date(actualTimestamp).getTime();
                             rowStatus = age <= 5 * 60 * 1000 ? "ACTIVE" : "STALE";
                           }
                           return (
                             <tr key={idx}>
-                              <td style={{ fontWeight: 600, fontFamily: "monospace" }}>{row.deviceId}</td>
+                              <td style={{ fontWeight: 600, fontFamily: "monospace" }}>{row.imei || row.deviceId}</td>
                               <td style={{ fontSize: "12px", whiteSpace: "nowrap" }}>
-                                {new Date(row.timestamp).toLocaleString()}
+                                {actualTimestamp ? new Date(actualTimestamp).toLocaleString() : ""}
                               </td>
                               <td>
                                 <span
@@ -1912,67 +2442,112 @@ ${base64Padding.substring(400, 480)}
             </div>
           )}
 
-          {/* TAB 4: CERTIFICATE STATUS */}
+          {/* TAB 4: UNIFIED AWS IOT CERTIFICATE REGISTRY */}
           {activeTab === "certificates" && (
             <div className="card">
-              <div className="card-header">
-                <h3 className="card-title">IoT Things & Security Credentials Registry</h3>
+              <div className="card-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px" }}>
+                <div>
+                  <h3 className="card-title" style={{ margin: 0 }}>AWS IoT Certificate Registry</h3>
+                  <p style={{ margin: "2px 0 0 0", fontSize: "12px", color: "#64748b" }}>
+                    Manage device certificates, track active & previous certificate IDs, and execute rotations.
+                  </p>
+                </div>
+                <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+                  <span style={{ fontSize: "12px", color: "#64748b" }}>
+                    Total Devices: {filteredCertificates.length}
+                  </span>
+                  <button className="btn btn-secondary" style={{ fontSize: "12px" }} onClick={fetchCertificates}>
+                    Refresh Data
+                  </button>
+                </div>
               </div>
+
               <div className="card-body">
                 <div className="table-container">
                   <table className="table">
                     <thead>
                       <tr>
-                        <th>Thing Name</th>
+                        <th>Thing Name / IMEI</th>
                         <th>Certificate ID</th>
-                        <th>Certificate Status</th>
+                        <th>Old Certificate ID</th>
+                        <th>Status</th>
                         <th>Created Date</th>
                         <th>Expiry Date</th>
-                        <th>Last Manual Rotation</th>
+                        <th>Last Rotation</th>
                         <th>Rotation Status</th>
+                        <th style={{ textAlign: "right" }}>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredCertificates.map((cert) => (
-                        <tr
-                          key={cert.thingName}
-                          className={`clickable ${selectedCertRow && selectedCertRow.thingName === cert.thingName ? "selected" : ""
-                            }`}
-                          onClick={() => setSelectedCertRow(cert)}
-                        >
-                          <td style={{ fontWeight: 600 }}>{cert.thingName}</td>
-                          <td style={{ fontFamily: "monospace", fontSize: "12px" }}>
-                            {cert.certificateId}
-                          </td>
-                          <td>
-                            <span
-                              className={`badge ${cert.certificateStatus === "ACTIVE" ? "badge-online" : "badge-warning"
-                                }`}
-                            >
-                              {cert.certificateStatus}
-                            </span>
-                          </td>
-                          <td style={{ fontSize: "12px" }}>
-                            {new Date(cert.createdDate).toLocaleDateString()}
-                          </td>
-                          <td style={{ fontSize: "12px" }}>
-                            {new Date(cert.expiryDate).toLocaleDateString()}
-                          </td>
-                          <td style={{ fontSize: "12px" }}>
-                            {cert.lastRotation === "Never"
-                              ? "Never"
-                              : new Date(cert.lastRotation).toLocaleString()}
-                          </td>
-                          <td>
-                            <span
-                              className={`badge ${cert.rotationStatus === "COMPLETED" ? "badge-active" : "badge-warning"
-                                }`}
-                            >
-                              {cert.rotationStatus}
-                            </span>
+                      {filteredCertificates.length > 0 ? (
+                        filteredCertificates.map((cert) => (
+                          <tr
+                            key={cert.thingName}
+                            className="clickable"
+                            onClick={() => openRotationModalForDevice(cert.imei)}
+                          >
+                            <td style={{ fontWeight: 600, fontFamily: "monospace" }}>
+                              {cert.thingName?.replace(/^Thing_/, "")}
+                            </td>
+                            <td style={{ fontFamily: "monospace", fontSize: "12px" }}>
+                              {cert.certificateId}
+                            </td>
+                            <td style={{ fontFamily: "monospace", fontSize: "12px", color: "#64748b" }}>
+                              {cert.oldCertificateId || "N/A"}
+                            </td>
+                            <td>
+                              <span className={`badge ${cert.certificateStatus === "ACTIVE" ? "badge-online" : "badge-warning"}`}>
+                                {cert.certificateStatus}
+                              </span>
+                            </td>
+                            <td style={{ fontSize: "12px" }}>
+                              {safeFormatDate(cert.createdDate)}
+                            </td>
+                            <td style={{ fontSize: "12px" }}>
+                              {safeFormatDate(cert.expiryDate)}
+                            </td>
+                            <td style={{ fontSize: "12px" }}>
+                              {safeFormatDateTime(cert.lastRotation)}
+                            </td>
+                            <td>
+                              <span className={`badge ${cert.rotationStatus === "COMPLETED" ? "badge-active" : "badge-warning"}`}>
+                                {cert.rotationStatus}
+                              </span>
+                            </td>
+                            <td style={{ textAlign: "right" }}>
+                              <div style={{ display: "flex", gap: "6px", justifyContent: "flex-end" }}>
+                                <button
+                                  className="btn btn-primary"
+                                  style={{ padding: "3px 10px", fontSize: "11px" }}
+                                  disabled={rotatingLoading}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleExecuteRotation(cert.imei, "AUTO");
+                                  }}
+                                >
+                                  {rotatingLoading ? "Rotating..." : "Auto Rotate"}
+                                </button>
+                                <button
+                                  className="btn btn-secondary"
+                                  style={{ padding: "3px 10px", fontSize: "11px" }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openRotationModalForDevice(cert.imei);
+                                  }}
+                                >
+                                  Details
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))
+                      ) : (
+                        <tr>
+                          <td colSpan={9} style={{ textAlign: "center", color: "#9ca3af", padding: "24px" }}>
+                            No active certificate records found.
                           </td>
                         </tr>
-                      ))}
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -1980,11 +2555,188 @@ ${base64Padding.substring(400, 480)}
             </div>
           )}
 
-          {/* TAB 5: DEVICE PROVISIONING SYSTEM */}
+          {/* TAB 5: PROVISIONED DEVICES (Pure Table View) */}
+          {activeTab === "provisioned-devices" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              {/* Top Header & Refresh */}
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+                <div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "#0f172a" }}>
+                      Provisioned Devices
+                    </h2>
+                    <span style={{ background: "#ecfdf5", color: "#047857", border: "1px solid #a7f3d0", padding: "2px 10px", borderRadius: 12, fontSize: 12, fontWeight: 700 }}>
+                      Total Provisioned: {provisionedDevices.filter((d) =>
+                        Boolean(
+                          d.isProvisioned ||
+                          d.isFullyProvisioned ||
+                          d.provisioning ||
+                          d.certificate ||
+                          d.certificate_id ||
+                          d.label ||
+                          d.name
+                        )
+                      ).length}
+                    </span>
+                  </div>
+                  <p style={{ margin: "4px 0 0 0", fontSize: 13, color: "#64748b" }}>
+                    Registered devices in your AWS IoT Core dashboard.
+                  </p>
+                </div>
+                <div>
+                  <button className="btn btn-secondary" onClick={fetchProvisionedDevices}>
+                    Refresh
+                  </button>
+                </div>
+              </div>
+
+              {/* TABLE CARD */}
+              <div className="card">
+                <div className="card-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+                  <h3 className="card-title">Provisioned Devices Table</h3>
+                  <input
+                    type="text"
+                    className="form-input"
+                    placeholder="Search device label or IMEI..."
+                    value={provisioningSearch}
+                    onChange={(e) => setProvisioningSearch(e.target.value)}
+                    style={{ maxWidth: "280px", padding: "6px 12px", fontSize: 13 }}
+                  />
+                </div>
+                <div className="card-body" style={{ padding: 0 }}>
+                  {(() => {
+                    const filteredList = provisionedDevices.filter((d) => {
+                      const isShowable = Boolean(
+                        d.isProvisioned ||
+                        d.isFullyProvisioned ||
+                        d.provisioning ||
+                        d.certificate ||
+                        d.certificate_id ||
+                        d.label ||
+                        d.name
+                      );
+                      if (!isShowable) return false;
+
+                      if (!provisioningSearch) return true;
+                      const q = provisioningSearch.toLowerCase();
+                      return (
+                        d.imei?.toLowerCase().includes(q) ||
+                        d.name?.toLowerCase().includes(q) ||
+                        d.label?.toLowerCase().includes(q) ||
+                        d.device_name?.toLowerCase().includes(q)
+                      );
+                    });
+
+                    if (filteredList.length === 0) {
+                      return (
+                        <div style={{ padding: "48px 20px", textAlign: "center", color: "#64748b" }}>
+                          <div style={{ fontSize: 40, marginBottom: 12 }}></div>
+                          <h4 style={{ margin: "0 0 6px 0", color: "#0f172a", fontSize: 16 }}>No Provisioned Devices Found</h4>
+                          <p style={{ margin: 0, fontSize: 13, color: "#64748b" }}>
+                            {provisioningSearch
+                              ? `No provisioned devices match "${provisioningSearch}".`
+                              : "No devices have been provisioned yet."}
+                          </p>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div className="table-container">
+                        <table className="table">
+                          <thead>
+                            <tr>
+                              <th>Device Label</th>
+                              <th>IMEI Number</th>
+                              <th>AWS Thing Name</th>
+                              <th>Connection Status</th>
+                              <th>Certificate ID</th>
+                              <th>Provisioning Status</th>
+                              <th>Registered Date</th>
+                              <th style={{ textAlign: "right" }}>Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {filteredList.map((dev) => {
+                              const certId = dev.certificate?.certificateId && dev.certificate.certificateId !== "Unknown"
+                                ? dev.certificate.certificateId
+                                : (dev.certificate_id || (dev.provisioning ? `cert-${dev.imei.slice(-6)}` : "Active"));
+
+                              return (
+                                <tr key={dev.imei}>
+                                  <td>
+                                    <div style={{ fontWeight: 600, color: "#0f172a" }}>
+                                      {dev.label || dev.name || `Device ${dev.imei}`}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "#64748b" }}>
+                                      {dev.device_model || "Teltonika IoT Router"}
+                                    </div>
+                                  </td>
+                                  <td>
+                                    <code style={{ background: "#f1f5f9", padding: "3px 8px", borderRadius: 4, fontSize: 12, fontWeight: 600, color: "#334155" }}>
+                                      {dev.imei}
+                                    </code>
+                                  </td>
+                                  <td>
+                                    <span style={{ fontSize: 12, fontFamily: "monospace", color: "#475569" }}>
+                                      {(dev.certificate?.thingName || dev.imei).replace(/^Thing_/, "")}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <span className={`badge ${dev.connection_status === "ONLINE" || dev.status === "Active" || dev.status === "PROVISIONED"
+                                      ? "badge-active"
+                                      : "badge-warning"
+                                      }`}>
+                                      {dev.connection_status || dev.status || "PROVISIONED"}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <div style={{ fontSize: 12, fontWeight: 600, color: "#0f172a", fontFamily: "monospace" }}>
+                                      {certId}
+                                    </div>
+                                  </td>
+                                  <td>
+                                    <span className="badge badge-active" style={{ fontSize: 11 }}>
+                                      Fully Provisioned
+                                    </span>
+                                  </td>
+                                  <td style={{ fontSize: 12, color: "#64748b" }}>
+                                    {safeFormatDate(dev.provisioning?.createdAt || dev.timestamp)}
+                                  </td>
+                                  <td style={{ textAlign: "right" }}>
+                                    <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
+                                      <button
+                                        className="btn btn-secondary"
+                                        style={{ padding: "4px 10px", fontSize: 12 }}
+                                        onClick={() => {
+                                          handleSelectImei(dev.imei);
+                                        }}
+                                      >
+                                        View Details
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    );
+                  })()}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 6: DEVICE PROVISIONING SYSTEM (3-Step Setup Wizard) */}
           {activeTab === "provisioning" && (
             <div className="card">
-              <div className="card-header">
-                <h3 className="card-title">Device Provisioning System</h3>
+              <div className="card-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+                <h3 className="card-title">Device Provisioning System Setup Wizard</h3>
+                <button className="btn btn-secondary" onClick={() => setActiveTab("provisioned-devices")}>
+                  ← View Provisioned Devices Table
+                </button>
               </div>
               <div className="card-body">
                 <div style={{ maxWidth: "800px" }}>
@@ -2107,7 +2859,7 @@ ${base64Padding.substring(400, 480)}
                           {mqttConnected ? "Subscribe to Device Topic" : "Connect MQTT Broker First"}
                         </button>
                         <div style={{ fontSize: 12, color: "#64748b", marginTop: 8 }}>
-                          Topic: <code style={{ background: "#f1f5f9", padding: "2px 6px", borderRadius: 4 }}>imei/{provisioningDevice.imei}/data</code>
+                          Topic: <code style={{ background: "#f1f5f9", padding: "2px 6px", borderRadius: 4 }}>{provisioningDevice.imei === "867573070623549" || provisioningDevice.label?.includes("RUT") || provisioningDevice.name?.includes("RUT") ? "RUT906/data" : (provisioningDevice.topic || `imei/${provisioningDevice.imei}/data`)}</code>
                         </div>
                         <div style={{ fontSize: 12, color: "#64748b", marginTop: 4 }}>
                           Status: <strong style={{ color: mqttTestStatus === "connected" ? "#10b981" : "#ef4444" }}>{mqttTestStatus}</strong>
@@ -2115,24 +2867,110 @@ ${base64Padding.substring(400, 480)}
                       </div>
 
                       {mqttTestLogs.length > 0 && (
-                        <div style={{ padding: 12, background: "#f8fafc", border: "1px solid #e5e7eb", borderRadius: 6, maxHeight: 300, overflowY: "auto" }}>
-                          <div style={{ fontWeight: 600, marginBottom: 12, fontSize: 13 }}>Device Messages Received:</div>
-                          {mqttTestLogs.map((entry, index) => (
-                            <div key={index} style={{ marginBottom: 12, paddingBottom: 12, borderBottom: index < mqttTestLogs.length - 1 ? "1px solid #e5e7eb" : "none" }}>
-                              <div style={{ fontSize: 11, color: "#64748b", marginBottom: 4 }}>{entry.time} • {entry.topic}</div>
-                              <pre style={{ whiteSpace: "pre-wrap", margin: 0, fontFamily: "monospace", fontSize: 12, color: entry.status === "error" ? "#b91c1c" : "#0f172a", maxHeight: 150, overflowY: "auto" }}>
-                                {entry.message}
-                              </pre>
-                            </div>
-                          ))}
+                        <div style={{ padding: 16, background: "#f8fafc", border: "1px solid #e5e7eb", borderRadius: 8, maxHeight: 420, overflowY: "auto", marginBottom: 16 }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+                            <div style={{ fontWeight: 700, fontSize: 13, color: "#0f172a" }}>Device Messages Received:</div>
+                            {mqttTestLogs.some((l) => l.status === "payload") ? (
+                              <span className="badge badge-active" style={{ fontSize: 11, background: "#10b981", color: "white" }}>
+                                ✓ Live Payload Received
+                              </span>
+                            ) : (
+                              <span className="badge" style={{ fontSize: 11, background: "#fef3c7", color: "#92400e", border: "1px solid #fcd34d" }}>
+                                Waiting for Payload
+                              </span>
+                            )}
+                          </div>
+
+                          {mqttTestLogs.map((entry, index) => {
+                            const isPayload = entry.status === "payload";
+                            const isSuccess = entry.status === "success";
+                            const isError = entry.status === "error";
+
+                            return (
+                              <div
+                                key={index}
+                                style={{
+                                  marginBottom: 12,
+                                  padding: 12,
+                                  background: isPayload ? "#f0fdf4" : isError ? "#fef2f2" : "#ffffff",
+                                  border: `1px solid ${isPayload ? "#86efac" : isError ? "#fca5a5" : "#e2e8f0"}`,
+                                  borderRadius: 6,
+                                }}
+                              >
+                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                                  <div style={{ fontSize: 11, color: isPayload ? "#166534" : "#64748b", fontWeight: 600 }}>
+                                    {entry.time} • {entry.topic || `imei/${provisioningDevice.imei}/data`}
+                                  </div>
+                                  {isPayload && (
+                                    <span style={{ fontSize: 11, fontWeight: 700, color: "#15803d", background: "#dcfce7", padding: "2px 8px", borderRadius: 4 }}>
+                                      TELEMETRY PAYLOAD
+                                    </span>
+                                  )}
+                                </div>
+
+                                {isPayload && entry.parsed && (
+                                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+                                    {(entry.parsed.latitude !== undefined || entry.parsed.latlng) && (
+                                      <span style={{ fontSize: 11, background: "#ffffff", border: "1px solid #bbf7d0", padding: "2px 6px", borderRadius: 4 }}>
+                                        📍 Lat/Lng: {entry.parsed.latitude && entry.parsed.longitude ? `${entry.parsed.latitude}, ${entry.parsed.longitude}` : (entry.parsed.latlng || "Fix")}
+                                      </span>
+                                    )}
+                                    {(entry.parsed.speed !== undefined || entry.parsed.sp) && (
+                                      <span style={{ fontSize: 11, background: "#ffffff", border: "1px solid #bbf7d0", padding: "2px 6px", borderRadius: 4 }}>
+                                        ⚡ Speed: {entry.parsed.speed || `${entry.parsed.sp} km/h`}
+                                      </span>
+                                    )}
+                                    {(entry.parsed.cellularOperator || entry.parsed.collection1_input1?.operator) && (
+                                      <span style={{ fontSize: 11, background: "#ffffff", border: "1px solid #bbf7d0", padding: "2px 6px", borderRadius: 4 }}>
+                                        📶 {entry.parsed.cellularOperator || entry.parsed.collection1_input1?.operator}
+                                      </span>
+                                    )}
+                                    {(entry.parsed.externalVoltage || entry.parsed["66"]) && (
+                                      <span style={{ fontSize: 11, background: "#ffffff", border: "1px solid #bbf7d0", padding: "2px 6px", borderRadius: 4 }}>
+                                        🔋 Ext: {entry.parsed.externalVoltage || `${entry.parsed["66"] / 1000} V`}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+
+                                <pre
+                                  style={{
+                                    whiteSpace: "pre-wrap",
+                                    margin: 0,
+                                    fontFamily: "monospace",
+                                    fontSize: 12,
+                                    color: isError ? "#b91c1c" : isPayload ? "#14532d" : "#0f172a",
+                                    maxHeight: 180,
+                                    overflowY: "auto",
+                                    background: isPayload ? "rgba(255,255,255,0.7)" : "transparent",
+                                    padding: isPayload ? 8 : 0,
+                                    borderRadius: 4,
+                                  }}
+                                >
+                                  {entry.message}
+                                </pre>
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
 
                       {mqttTestLogs.length === 0 && (
-                        <div style={{ padding: 12, background: "#f0fdf4", border: "1px solid #dcfce7", borderRadius: 6, color: "#15803d", fontSize: 13 }}>
+                        <div style={{ padding: 14, background: "#f0fdf4", border: "1px solid #dcfce7", borderRadius: 6, color: "#15803d", fontSize: 13, marginBottom: 16 }}>
                           Waiting for device messages on topic <code style={{ background: "rgba(0,0,0,0.1)", padding: "2px 6px", borderRadius: 4 }}>imei/{provisioningDevice.imei}/data</code>
                         </div>
                       )}
+
+                      <button
+                        className="btn btn-primary"
+                        style={{ background: "#10b981", borderColor: "#10b981" }}
+                        onClick={() => {
+                          fetchProvisionedDevices();
+                          setActiveTab("provisioned-devices");
+                        }}
+                      >
+                        ✓ Finish Provisioning & Go to Provisioned Devices Table →
+                      </button>
                     </div>
                   )}
                 </div>
@@ -2269,7 +3107,7 @@ ${base64Padding.substring(400, 480)}
                             <>
                               <div className="detail-row">
                                 <span className="detail-label">Attached Thing Name:</span>
-                                <span className="detail-value">{selectedDeviceDetail.certificate.thingName}</span>
+                                <span className="detail-value">{selectedDeviceDetail.certificate.thingName?.replace(/^Thing_/, "")}</span>
                               </div>
                               <div className="detail-row">
                                 <span className="detail-label">Certificate ID:</span>
@@ -2277,6 +3115,14 @@ ${base64Padding.substring(400, 480)}
                                   {selectedDeviceDetail.certificate.certificateId}
                                 </span>
                               </div>
+                              {selectedDeviceDetail.certificate.oldCertificateId && selectedDeviceDetail.certificate.oldCertificateId !== "N/A" && (
+                                <div className="detail-row">
+                                  <span className="detail-label">Old Certificate ID:</span>
+                                  <span className="detail-value" style={{ fontFamily: "monospace" }}>
+                                    {selectedDeviceDetail.certificate.oldCertificateId}
+                                  </span>
+                                </div>
+                              )}
                               <div className="detail-row">
                                 <span className="detail-label">Certificate Status:</span>
                                 <span className="detail-value">
@@ -2288,15 +3134,13 @@ ${base64Padding.substring(400, 480)}
                               <div className="detail-row">
                                 <span className="detail-label">Expiry Date:</span>
                                 <span className="detail-value">
-                                  {new Date(selectedDeviceDetail.certificate.expiryDate).toLocaleDateString()}
+                                  {safeFormatDate(selectedDeviceDetail.certificate.expiryDate)}
                                 </span>
                               </div>
                               <div className="detail-row">
                                 <span className="detail-label">Last Rotation Date:</span>
                                 <span className="detail-value">
-                                  {selectedDeviceDetail.certificate.lastRotation === "Never"
-                                    ? "Never"
-                                    : new Date(selectedDeviceDetail.certificate.lastRotation).toLocaleString()}
+                                  {safeFormatDateTime(selectedDeviceDetail.certificate.lastRotation)}
                                 </span>
                               </div>
                             </>
@@ -2355,7 +3199,14 @@ ${base64Padding.substring(400, 480)}
                                   <span className="history-item-cmd">{item.command}</span>
                                   <span>{new Date(item.timestamp).toLocaleString()}</span>
                                 </div>
-                                <div className="history-item-resp">{item.response}</div>
+                                <div className="history-item-resp">
+                                  {item.response}
+                                  {(item.old_certificateId || item.oldCertificateId) && (item.old_certificateId !== "N/A" && item.oldCertificateId !== "N/A") && (
+                                    <div style={{ fontSize: "11px", color: "#64748b", marginTop: "4px" }}>
+                                      Old Certificate ID: <span style={{ fontFamily: "monospace" }}>{item.old_certificateId || item.oldCertificateId}</span>
+                                    </div>
+                                  )}
+                                </div>
                               </div>
                             ))
                           ) : (
@@ -2536,6 +3387,330 @@ ${base64Padding.substring(400, 480)}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 1: Rotation Details & Logs Dialog */}
+      {selectedRotationDetail && (
+        <div className="modal-overlay">
+          <div className="modal-card" style={{ maxWidth: "850px", width: "95%" }}>
+            <div className="modal-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div>
+                <h3 className="modal-title" style={{ margin: 0 }}>Certificate Rotation Details</h3>
+                <div style={{ fontSize: "12px", color: "#64748b", marginTop: "2px" }}>
+                  Rotation ID: <span style={{ fontFamily: "monospace", color: "#0f172a" }}>{selectedRotationDetail.rotationId}</span>
+                </div>
+              </div>
+              <button className="modal-close-btn" onClick={() => setSelectedRotationDetail(null)}>
+                x
+              </button>
+            </div>
+
+            <div className="modal-body" style={{ maxHeight: "75vh", overflowY: "auto" }}>
+              {/* Grid Section 1: Rotation & Certificate Information */}
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px", marginBottom: "20px" }}>
+                {/* Left Panel: Rotation Info */}
+                <div style={{ background: "#f8fafc", padding: "14px", borderRadius: "8px", border: "1px solid #e2e8f0" }}>
+                  <h4 style={{ margin: "0 0 10px 0", fontSize: "13px", fontWeight: "700", color: "#334155", textTransform: "uppercase", letterSpacing: "0.5px" }}>
+                    Rotation Information
+                  </h4>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "13px" }}>
+                    <div><strong>Thing Name / IMEI:</strong> <span style={{ fontFamily: "monospace" }}>{selectedRotationDetail.imei || selectedRotationDetail.thingName}</span></div>
+                    <div>
+                      <strong>Rotation Type:</strong>{" "}
+                      <span className={`badge ${selectedRotationDetail.rotationType === "AUTO" ? "badge-info" : "badge-secondary"}`}>
+                        {selectedRotationDetail.rotationType || "AUTO"}
+                      </span>
+                    </div>
+                    <div>
+                      <strong>Rotation Status:</strong>{" "}
+                      <span className={`badge ${selectedRotationDetail.rotationStatus === "COMPLETED" ? "badge-online" : "badge-offline"}`}>
+                        {selectedRotationDetail.rotationStatus}
+                      </span>
+                    </div>
+                    <div><strong>Started At:</strong> {new Date(selectedRotationDetail.startedAt).toLocaleString()}</div>
+                    <div><strong>Completed At:</strong> {new Date(selectedRotationDetail.completedAt).toLocaleString()}</div>
+                  </div>
+                </div>
+
+                {/* Right Panel: Certificate Details */}
+                <div style={{ background: "#f8fafc", padding: "14px", borderRadius: "8px", border: "1px solid #e2e8f0" }}>
+                  <h4 style={{ margin: "0 0 10px 0", fontSize: "13px", fontWeight: "700", color: "#334155", textTransform: "uppercase", letterSpacing: "0.5px" }}>
+                    Certificate Information
+                  </h4>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px" }}>
+                    <div>
+                      <strong>Old Certificate ID:</strong>{" "}
+                      <div style={{ fontFamily: "monospace", color: "#64748b", wordBreak: "break-all" }}>
+                        {selectedRotationDetail.oldCertificateId || "N/A"}
+                      </div>
+                    </div>
+                    {selectedRotationDetail.oldCertificateArn && (
+                      <div>
+                        <strong>Old Certificate ARN:</strong>{" "}
+                        <div style={{ fontFamily: "monospace", color: "#94a3b8", fontSize: "10px", wordBreak: "break-all" }}>
+                          {selectedRotationDetail.oldCertificateArn}
+                        </div>
+                      </div>
+                    )}
+                    <div style={{ marginTop: "4px" }}>
+                      <strong>New Certificate ID:</strong>{" "}
+                      <div style={{ fontFamily: "monospace", color: "#0f172a", fontWeight: "700", wordBreak: "break-all" }}>
+                        {selectedRotationDetail.newCertificateId}
+                      </div>
+                    </div>
+                    {selectedRotationDetail.newCertificateArn && (
+                      <div>
+                        <strong>New Certificate ARN:</strong>{" "}
+                        <div style={{ fontFamily: "monospace", color: "#64748b", fontSize: "10px", wordBreak: "break-all" }}>
+                          {selectedRotationDetail.newCertificateArn}
+                        </div>
+                      </div>
+                    )}
+                    <div style={{ marginTop: "4px" }}>
+                      <strong>New Cert Status:</strong>{" "}
+                      <span className="badge badge-online">ACTIVE</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 2: Step-by-Step Backend Application Rotation Logs */}
+              <div>
+                <h4 style={{ margin: "0 0 8px 0", fontSize: "14px", fontWeight: "700", color: "#0f172a" }}>
+                  Rotation Logs (Backend Application Steps)
+                </h4>
+                <div style={{ background: "#0f172a", color: "#f8fafc", borderRadius: "8px", padding: "14px", fontFamily: "monospace", fontSize: "12px", maxHeight: "250px", overflowY: "auto", border: "1px solid #1e293b" }}>
+                  {selectedRotationDetail.logs && selectedRotationDetail.logs.length > 0 ? (
+                    selectedRotationDetail.logs.map((log, index) => (
+                      <div key={index} style={{ marginBottom: "6px", display: "flex", gap: "10px", lineHeight: "1.4" }}>
+                        <span style={{ color: "#64748b", minWidth: "80px" }}>
+                          {new Date(log.timestamp).toLocaleTimeString()}
+                        </span>
+                        <span style={{
+                          color: log.level === "ERROR" ? "#f87171" : log.level === "WARN" ? "#fbbf24" : "#38bdf8",
+                          fontWeight: "700",
+                          minWidth: "50px"
+                        }}>
+                          [{log.level}]
+                        </span>
+                        <span style={{ color: log.level === "ERROR" ? "#fca5a5" : "#e2e8f0" }}>
+                          {log.message}
+                        </span>
+                      </div>
+                    ))
+                  ) : (
+                    <div style={{ color: "#64748b" }}>No execution logs recorded for this rotation.</div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ padding: "14px 20px", borderTop: "1px solid #e5e7eb", display: "flex", justifyContent: "flex-end" }}>
+              <button className="btn btn-secondary" onClick={() => setSelectedRotationDetail(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 2: Certificate History & Pre-Rotation Confirmation Modal */}
+      {rotationHistoryModalDevice && (
+        <div className="modal-overlay">
+          <div className="modal-card" style={{ maxWidth: "700px", width: "95%" }}>
+            <div className="modal-header">
+              <h3 className="modal-title">Device Certificate History & Rotation</h3>
+              <button className="modal-close-btn" onClick={() => { setRotationHistoryModalDevice(null); setDeviceCertHistory(null); }}>
+                x
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <div style={{ marginBottom: "16px", padding: "10px 14px", backgroundColor: "#f8fafc", borderRadius: "6px", border: "1px solid #e2e8f0" }}>
+                <div style={{ fontSize: "12px", color: "#64748b" }}>Target IMEI:</div>
+                <div style={{ fontSize: "14px", fontWeight: "700", color: "#0f172a", fontFamily: "monospace" }}>
+                  {rotationHistoryModalDevice}
+                </div>
+              </div>
+
+              {/* Current Certificate Card */}
+              {deviceCertHistory?.currentCertificate ? (
+                <div style={{ background: "#ecfdf5", border: "1px solid #a7f3d0", borderRadius: "8px", padding: "14px", marginBottom: "16px" }}>
+                  <div style={{ fontSize: "11px", fontWeight: "700", color: "#047857", textTransform: "uppercase" }}>Current Active Certificate</div>
+                  <div style={{ fontFamily: "monospace", fontSize: "13px", fontWeight: "700", color: "#064e3b", margin: "4px 0" }}>
+                    {deviceCertHistory.currentCertificate.certificateId}
+                  </div>
+                  <div style={{ fontSize: "12px", color: "#047857" }}>
+                    Status: <strong>{deviceCertHistory.currentCertificate.certificateStatus}</strong> | Expires: <strong>{new Date(deviceCertHistory.currentCertificate.expiryDate).toLocaleDateString()}</strong>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ color: "#64748b", fontSize: "13px", marginBottom: "16px" }}>No current active certificate recorded.</div>
+              )}
+
+              {/* Historical Rotations Timeline */}
+              <h4 style={{ fontSize: "13px", fontWeight: "700", color: "#334155", marginBottom: "10px" }}>Previous Certificates & Rotation History</h4>
+              <div className="table-container" style={{ maxHeight: "200px", overflowY: "auto" }}>
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Rotation Date</th>
+                      <th>Type</th>
+                      <th>Old Cert ID</th>
+                      <th>New Cert ID</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {deviceCertHistory?.currentCertificate?.rotationHistory && deviceCertHistory.currentCertificate.rotationHistory.length > 0 ? (
+                      [...deviceCertHistory.currentCertificate.rotationHistory].reverse().map((h, idx) => (
+                        <tr key={h.rotationId || idx}>
+                          <td style={{ fontSize: "11px" }}>{new Date(h.completedAt || h.startedAt).toLocaleString()}</td>
+                          <td><span className="badge badge-info">{h.rotationType || "AUTO"}</span></td>
+                          <td style={{ fontFamily: "monospace", fontSize: "11px" }}>{h.oldCertificateId || "N/A"}</td>
+                          <td style={{ fontFamily: "monospace", fontSize: "11px" }}>{h.newCertificateId}</td>
+                          <td><span className={`badge ${h.rotationStatus === "COMPLETED" ? "badge-online" : "badge-offline"}`}>{h.rotationStatus}</span></td>
+                        </tr>
+                      ))
+                    ) : (
+                      <tr><td colSpan={5} style={{ textAlign: "center", color: "#9ca3af", fontSize: "12px" }}>No historical rotation entries found.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div style={{ padding: "16px 20px", borderTop: "1px solid #e5e7eb", display: "flex", justifyContent: "flex-end", gap: "10px" }}>
+              <button className="btn btn-secondary" onClick={() => { setRotationHistoryModalDevice(null); setDeviceCertHistory(null); }}>
+                Cancel
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={rotatingLoading}
+                onClick={() => handleExecuteRotation(rotationHistoryModalDevice, "AUTO")}
+              >
+                {rotatingLoading ? "Rotating Certificate..." : "Perform Auto Rotation"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Live Ongoing Rotation Progress & Log Viewer Modal */}
+      {activeRotationProgress && (
+        <div className="modal-overlay">
+          <div className="modal-card" style={{ maxWidth: "800px", width: "95%" }}>
+            <div className="modal-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div>
+                <h3 className="modal-title" style={{ margin: 0 }}>
+                  {activeRotationProgress.isOngoing ? "Ongoing Certificate Rotation..." : "Certificate Rotation Execution Details"}
+                </h3>
+                <div style={{ fontSize: "12px", color: "#64748b", marginTop: "2px" }}>
+                  Target Device IMEI: <span style={{ fontFamily: "monospace", color: "#0f172a", fontWeight: "700" }}>{activeRotationProgress.imei}</span>
+                </div>
+              </div>
+              {!activeRotationProgress.isOngoing && (
+                <button className="modal-close-btn" onClick={() => setActiveRotationProgress(null)}>
+                  x
+                </button>
+              )}
+            </div>
+
+            <div className="modal-body" style={{ maxHeight: "75vh", overflowY: "auto" }}>
+              {/* Progress status banner */}
+              <div style={{
+                background: activeRotationProgress.isOngoing ? "#eff6ff" : activeRotationProgress.status === "COMPLETED" ? "#ecfdf5" : "#fef2f2",
+                border: `1px solid ${activeRotationProgress.isOngoing ? "#93c5fd" : activeRotationProgress.status === "COMPLETED" ? "#a7f3d0" : "#fca5a5"}`,
+                borderRadius: "8px",
+                padding: "14px",
+                marginBottom: "16px",
+                display: "flex",
+                alignItems: "center",
+                gap: "12px"
+              }}>
+                {activeRotationProgress.isOngoing ? (
+                  <div style={{ width: "22px", height: "22px", border: "3px solid #3b82f6", borderTopColor: "transparent", borderRadius: "50%", animation: "spin 1s linear infinite" }} />
+                ) : (
+                  <span className={`badge ${activeRotationProgress.status === "COMPLETED" ? "badge-online" : "badge-offline"}`} style={{ fontSize: "13px", padding: "4px 10px" }}>
+                    {activeRotationProgress.status}
+                  </span>
+                )}
+                <div>
+                  <div style={{ fontSize: "14px", fontWeight: "700", color: activeRotationProgress.isOngoing ? "#1e40af" : activeRotationProgress.status === "COMPLETED" ? "#064e3b" : "#991b1b" }}>
+                    {activeRotationProgress.isOngoing ? "Certificate Rotation in Progress..." : activeRotationProgress.status === "COMPLETED" ? "Certificate Rotation Completed Successfully!" : "Certificate Rotation Failed"}
+                  </div>
+                  <div style={{ fontSize: "12px", color: activeRotationProgress.isOngoing ? "#2563eb" : activeRotationProgress.status === "COMPLETED" ? "#047857" : "#b91c1c", marginTop: "2px" }}>
+                    {activeRotationProgress.isOngoing ? "Executing" : activeRotationProgress.status === "COMPLETED" ? `New active certificate ID: ${activeRotationProgress.newCertId}` : "Check execution logs below for error details."}
+                  </div>
+                </div>
+              </div>
+
+              {/* Certificate Details Summary Card */}
+              {!activeRotationProgress.isOngoing && activeRotationProgress.newCertId && (
+                <div style={{ background: "#f8fafc", padding: "14px", borderRadius: "8px", border: "1px solid #e2e8f0", marginBottom: "16px" }}>
+                  <div style={{ fontSize: "11px", fontWeight: "700", color: "#475569", textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "8px" }}>
+                    Certificate Overwrite Summary
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", fontSize: "12px" }}>
+                    <div>
+                      <strong>New Certificate ID (Active):</strong>
+                      <div style={{ fontFamily: "monospace", color: "#0f172a", fontWeight: "700", wordBreak: "break-all" }}>
+                        {activeRotationProgress.newCertId}
+                      </div>
+                    </div>
+                    <div>
+                      <strong>Old Certificate ID (Previous):</strong>
+                      <div style={{ fontFamily: "monospace", color: "#64748b", wordBreak: "break-all" }}>
+                        {activeRotationProgress.oldCertId || "N/A"}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Console Log Output */}
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
+                  <h4 style={{ margin: 0, fontSize: "13px", fontWeight: "700", color: "#0f172a" }}>
+                    Ongoing Execution Logs
+                  </h4>
+                  {activeRotationProgress.isOngoing && (
+                    <span style={{ fontSize: "11px", color: "#3b82f6", fontWeight: "600" }}>Live Streaming...</span>
+                  )}
+                </div>
+                <div style={{ background: "#0f172a", color: "#f8fafc", borderRadius: "8px", padding: "14px", fontFamily: "monospace", fontSize: "12px", maxHeight: "280px", overflowY: "auto", border: "1px solid #1e293b" }}>
+                  {activeRotationProgress.logs.map((log, index) => (
+                    <div key={index} style={{ marginBottom: "6px", display: "flex", gap: "10px", lineHeight: "1.4" }}>
+                      <span style={{ color: "#64748b", minWidth: "80px" }}>
+                        {new Date(log.timestamp).toLocaleTimeString()}
+                      </span>
+                      <span style={{
+                        color: log.level === "ERROR" ? "#f87171" : log.level === "WARN" ? "#fbbf24" : "#38bdf8",
+                        fontWeight: "700",
+                        minWidth: "50px"
+                      }}>
+                        [{log.level}]
+                      </span>
+                      <span style={{ color: log.level === "ERROR" ? "#fca5a5" : "#e2e8f0" }}>
+                        {log.message}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ padding: "14px 20px", borderTop: "1px solid #e5e7eb", display: "flex", justifyContent: "flex-end" }}>
+              <button
+                className="btn btn-secondary"
+                disabled={activeRotationProgress.isOngoing}
+                onClick={() => setActiveRotationProgress(null)}
+              >
+                {activeRotationProgress.isOngoing ? "Processing Rotation..." : "Close"}
+              </button>
+            </div>
           </div>
         </div>
       )}

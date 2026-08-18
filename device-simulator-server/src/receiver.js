@@ -112,6 +112,23 @@ client.on("message", (topic, payload) => {
   }
 });
 
+function parseLocalTime(localTimeStr) {
+  if (!localTimeStr || typeof localTimeStr !== "string") return null;
+  const parts = localTimeStr.trim().split(" ");
+  if (parts.length !== 2) return null;
+  const dateParts = parts[0].split("/");
+  const timeParts = parts[1].split(":");
+  if (dateParts.length !== 3 || timeParts.length !== 3) return null;
+  const day = parseInt(dateParts[0], 10);
+  const month = parseInt(dateParts[1], 10) - 1; // 0-indexed
+  const year = parseInt(dateParts[2], 10);
+  const hours = parseInt(timeParts[0], 10);
+  const minutes = parseInt(timeParts[1], 10);
+  const seconds = parseInt(timeParts[2], 10);
+  const date = new Date(year, month, day, hours, minutes, seconds);
+  return date.getTime() ? date.toISOString() : null;
+}
+
 function decodeTeltonikaTelemetry(message, topic) {
   const reported = message?.state?.reported ?? message?.reported ?? message;
 
@@ -127,7 +144,14 @@ function decodeTeltonikaTelemetry(message, topic) {
     ignition: decodeBinaryStatus(reported["239"] ?? reported.ignition, "ON", "OFF"),
     latitude: location.latitude,
     longitude: location.longitude,
-    timestamp: formatTimestamp(reported.ts ?? reported.timestamp),
+    timestamp: (() => {
+      const localTimeStr = message?.payload?.input1?.local_time || 
+                           message?.input1?.local_time || 
+                           reported?.payload?.input1?.local_time || 
+                           reported?.input1?.local_time;
+      const parsedLocalTime = parseLocalTime(localTimeStr);
+      return parsedLocalTime || formatTimestamp(reported.ts ?? reported.timestamp);
+    })(),
 
     // RFID Decoders (Handles 1-Wire, RS232, and standard RFID)
     rfid78: decodeRfidTag(reported["78"] ?? reported.rfid),
@@ -151,16 +175,30 @@ function decodeTeltonikaTelemetry(message, topic) {
 }
 
 function getDeviceId(message, topic) {
-  if (message?.deviceId) return String(message.deviceId);
-  if (message?.state?.reported?.deviceId) return String(message.state.reported.deviceId);
-  if (message?.imei) return String(message.imei);
-  if (message?.state?.reported?.imei) return String(message.state.reported.imei);
-
-  const topicParts = topic.split("/").filter(Boolean);
-  if (topicParts.length >= 2 && topicParts[topicParts.length - 1] === "data") {
-    return topicParts[topicParts.length - 2];
+  let devId = "Unknown";
+  if (message?.payload?.collection1_input1?.imei) devId = String(message.payload.collection1_input1.imei);
+  else if (message?.collection1_input1?.imei) devId = String(message.collection1_input1.imei);
+  else if (message?.state?.reported?.payload?.collection1_input1?.imei) devId = String(message.state.reported.payload.collection1_input1.imei);
+  else if (message?.state?.reported?.collection1_input1?.imei) devId = String(message.state.reported.collection1_input1.imei);
+  else if (message?.deviceId) devId = String(message.deviceId);
+  else if (message?.state?.reported?.deviceId) devId = String(message.state.reported.deviceId);
+  else if (message?.imei) devId = String(message.imei);
+  else if (message?.state?.reported?.imei) devId = String(message.state.reported.imei);
+  else {
+    const topicParts = topic.split("/").filter(Boolean);
+    if (topicParts.length >= 2 && topicParts[topicParts.length - 1] === "data") {
+      const potentialImei = topicParts[topicParts.length - 2];
+      if (/^\d+$/.test(potentialImei) && potentialImei.length >= 14) {
+        devId = potentialImei;
+      } else {
+        devId = config.deviceId || "Unknown";
+      }
+    } else {
+      devId = config.deviceId || "Unknown";
+    }
   }
-  return config.deviceId || "Unknown";
+
+  return devId;
 }
 
 function parseLatitudeLongitude(reported) {
@@ -193,7 +231,11 @@ function parseLatitudeLongitude(reported) {
 function formatTimestamp(value) {
   if (!value) return "Not available";
   const num = Number(value);
-  const date = !Number.isNaN(num) ? new Date(num) : new Date(value);
+  if (!Number.isNaN(num)) {
+    const ms = num < 99999999999 ? num * 1000 : num;
+    return new Date(ms).toISOString();
+  }
+  const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "Invalid timestamp" : date.toISOString();
 }
 
